@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { playCyberBeep, playScanTone } from '../utils/sound';
 
 const LOOPS = [
@@ -179,6 +179,25 @@ export default function AnalyzerTab() {
   const [hasScanned, setHasScanned] = useState(false);
   const [scanProgress, setScanProgress] = useState(0);
   const [laneInspectMsg, setLaneInspectMsg] = useState(null);
+  const scanIntervalRef = useRef(null);
+  const scanTimeoutRef = useRef(null);
+
+  const clearScanTimers = useCallback(() => {
+    if (scanIntervalRef.current) {
+      clearInterval(scanIntervalRef.current);
+      scanIntervalRef.current = null;
+    }
+    if (scanTimeoutRef.current) {
+      clearTimeout(scanTimeoutRef.current);
+      scanTimeoutRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearScanTimers();
+    };
+  }, [clearScanTimers]);
 
   const presetLoops = LOOPS.find(l => l.id === selectedLoopId) || LOOPS[0];
   const customEvaluation = analyzeCustomKernel(customCode, simdWidth);
@@ -243,6 +262,7 @@ export default function AnalyzerTab() {
   const activeStatusText = getStatusText(selectedLoopId, simdWidth);
 
   const handleSelectLoop = (id) => {
+    clearScanTimers();
     if (id === 0) {
       setIsCustomMode(true);
     } else {
@@ -262,6 +282,7 @@ export default function AnalyzerTab() {
   };
 
   const triggerScan = () => {
+    clearScanTimers();
     setIsScanning(true);
     setHasScanned(false);
     setScanProgress(0);
@@ -269,12 +290,16 @@ export default function AnalyzerTab() {
     playScanTone();
 
     let p = 0;
-    const interval = setInterval(() => {
+    scanIntervalRef.current = setInterval(() => {
       p += 20;
       if (p >= 100) {
-        clearInterval(interval);
+        if (scanIntervalRef.current) {
+          clearInterval(scanIntervalRef.current);
+          scanIntervalRef.current = null;
+        }
         setScanProgress(100);
-        setTimeout(() => {
+        scanTimeoutRef.current = setTimeout(() => {
+          scanTimeoutRef.current = null;
           setIsScanning(false);
           setHasScanned(true);
           if (currentLoop.verdict === "Vectorizable") {

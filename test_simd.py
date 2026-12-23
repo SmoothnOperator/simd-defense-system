@@ -107,6 +107,44 @@ def test_module_3_recommender():
     assert "Array" in res_phy.recommended_architecture
 
 
+def test_module_2_n1_vector_add():
+    """Validates edge case n=1 for vector_add without errors or division by zero."""
+    sim = SIMDSimulator()
+    res = sim.simulate_vector_add(n=1)
+    assert res.n == 1
+    assert res.scalar_cycles == 5
+    assert res.vector_cycles == 13
+    assert res.array_cycles == 3
+    assert len(res.strip_chunks) == 1
+    assert res.strip_chunks[0].length == 1
+    assert res.speedup_vector_vs_scalar == round(5 / 13, 2)
+
+
+def test_module_2_stencil_n2_rejected():
+    """Validates that n=2 on stencil raises ValueError cleanly instead of ZeroDivisionError."""
+    sim = SIMDSimulator()
+    with pytest.raises(ValueError, match="n must be an integer >= 3"):
+        sim.simulate_stencil(n=2)
+
+
+def test_module_2_invalid_inputs():
+    """Validates guards against n < 1, width <= 0, and invalid PE counts."""
+    sim = SIMDSimulator()
+    for bad_n in (0, -5, False, 1.5):
+        with pytest.raises(ValueError):
+            sim.simulate_vector_add(n=bad_n)
+    for bad_stencil_n in (0, 1, 2, -1, True):
+        with pytest.raises(ValueError):
+            sim.simulate_stencil(n=bad_stencil_n)
+
+    with pytest.raises(ValueError):
+        SIMDSimulator(vector_reg_length=0)
+    with pytest.raises(ValueError):
+        SIMDSimulator(vector_reg_length=-8)
+    with pytest.raises(ValueError):
+        SIMDSimulator(array_pe_count=0)
+
+
 def test_module_4_visualizer():
     """Validates that plots generate and save correctly."""
     vis = SpeedupVisualizer()

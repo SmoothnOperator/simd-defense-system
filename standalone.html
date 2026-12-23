@@ -1796,7 +1796,8 @@ function updateSimdLaneGrid(loopId, isScanned) {
         }
     };
 
-    const cfg = laneConfigs[loopId] || laneConfigs[1];
+    const customAnalysis = isCustomLoopMode ? analyzeCustomKernel(customLoopCode, currentSimdLaneWidth) : null;
+    const cfg = customAnalysis ? customAnalysis.laneConfig : (laneConfigs[loopId] || laneConfigs[1]);
 
     for (let p = 0; p < currentSimdLaneWidth; p++) {
         const box = document.createElement('div');
@@ -1817,9 +1818,13 @@ function updateSimdLaneGrid(loopId, isScanned) {
 
     if (badge) {
         badge.innerText = isScanned ? cfg.status : `LANES (0-${currentSimdLaneWidth-1}): STANDBY // BUFFER LOADED`;
-        badge.style.color = isScanned 
-            ? (loopId == 2 ? "var(--neon-amber)" : (loopId == 3 || loopId == 4 ? "var(--neon-amber)" : "var(--neon-emerald)"))
-            : "var(--neon-emerald)";
+        if (!isScanned) {
+            badge.style.color = "var(--neon-emerald)";
+        } else if (customAnalysis) {
+            badge.style.color = customAnalysis.verdict === "Vectorizable" ? "var(--neon-emerald)" : "var(--neon-amber)";
+        } else {
+            badge.style.color = (loopId == 2 || loopId == 3 || loopId == 4) ? "var(--neon-amber)" : "var(--neon-emerald)";
+        }
     }
 }
 
@@ -1840,6 +1845,15 @@ function inspectLane(loopId, p) {
             }, 600);
         }
     });
+
+    if (isCustomLoopMode) {
+        const customAnalysis = analyzeCustomKernel(customLoopCode, currentSimdLaneWidth);
+        const cfg = customAnalysis.laneConfig;
+        const item = cfg.special ? cfg.special(p) : cfg;
+        badge.innerText = `LANE ${p}: [${item.name}] // ${item.cls === 'hazard' ? 'BLOCKED by RAW loop-carried recurrence hazard' : item.cls === 'masked' ? 'MASKED OFF by predication or bank serialization' : 'ACTIVE compute slot executing in lockstep'}`;
+        badge.style.color = item.cls === 'hazard' ? "var(--neon-amber)" : "var(--neon-emerald)";
+        return;
+    }
 
     const msgs = {
         1: `LANE ${p}: Contiguous Lockstep Execution // C[${p}] = 2.5 * B[${p}] + C[${p}]. Zero dependency hazards.`,
@@ -2071,14 +2085,15 @@ function startHardwareRace() {
     if (podium) podium.style.display = 'none';
 
     let cyc = 0;
-    const n = simEngine.n;
-    const pe = simEngine.peCount;
+    const n = Math.max(simEngine.isStencil ? 3 : 1, simEngine.n || 1);
+    const pe = Math.max(1, simEngine.peCount || 8);
     const isStencil = simEngine.isStencil;
+    const effectiveN = isStencil ? (n - 2) : n;
 
-    const scalarTotal = isStencil ? 5 * (n - 2) : 5 * n;
-    const numChunks = Math.ceil((isStencil ? n - 2 : n) / 64);
-    const vectorTotal = isStencil ? (numChunks * 14 + (n - 2)) : (numChunks * 12 + n);
-    const arrayTotal = simEngine.targetArrayCycles;
+    const scalarTotal = 5 * effectiveN;
+    const numChunks = Math.ceil(effectiveN / 64);
+    const vectorTotal = isStencil ? (numChunks * 14 + effectiveN) : (numChunks * 12 + effectiveN);
+    const arrayTotal = Math.max(1, simEngine.targetArrayCycles);
     const maxCyc = Math.max(scalarTotal, vectorTotal, arrayTotal);
 
     function tick() {
@@ -2135,13 +2150,20 @@ function resizeCanvas() {
 
 function runSimEngine() {
     const isStencil = document.getElementById('simModeSelect').value === 'stencil';
-    const n = parseInt(document.getElementById('simNInput').value) || 64;
-    const peCount = parseInt(document.getElementById('simPeCountSelect').value) || 8;
+    const minN = isStencil ? 3 : 1;
+    const nInputEl = document.getElementById('simNInput');
+    const parsedN = parseInt(nInputEl.value, 10);
+    const n = Number.isFinite(parsedN) ? Math.max(minN, Math.min(512, parsedN)) : 64;
+    if (nInputEl && String(nInputEl.value) !== String(n)) {
+        nInputEl.value = n;
+    }
+    const parsedPe = parseInt(document.getElementById('simPeCountSelect').value, 10);
+    const peCount = Number.isFinite(parsedPe) ? Math.max(1, parsedPe) : 8;
 
     simEngine.isStencil = isStencil;
     simEngine.n = n;
     simEngine.peCount = peCount;
-    simEngine.totalSteps = Math.ceil(n / peCount);
+    simEngine.totalSteps = Math.max(1, Math.ceil(n / peCount));
     simEngine.stepIndex = 0;
     simEngine.currentCycles = 0;
     simEngine.subPhase = 0;
@@ -2150,9 +2172,10 @@ function runSimEngine() {
     resizeCanvas();
 
     // Formulas
-    const scalarCycles = isStencil ? 5 * (n - 2) : 5 * n;
-    const numChunks = Math.ceil((isStencil ? n - 2 : n) / 64);
-    const vectorCycles = isStencil ? (numChunks * 14 + (n - 2)) : (numChunks * 12 + n);
+    const effectiveN = isStencil ? (n - 2) : n;
+    const scalarCycles = 5 * effectiveN;
+    const numChunks = Math.ceil(effectiveN / 64);
+    const vectorCycles = isStencil ? (numChunks * 14 + effectiveN) : (numChunks * 12 + effectiveN);
     const arrayCycles = isStencil ? simEngine.totalSteps * 9 : simEngine.totalSteps * 3;
 
     simEngine.targetScalarCycles = scalarCycles;
@@ -2163,8 +2186,8 @@ function runSimEngine() {
     document.getElementById('statScalarCycles').innerText = scalarCycles;
     document.getElementById('statVectorCycles').innerText = vectorCycles;
     document.getElementById('statArrayCycles').innerText = "0 / " + arrayCycles;
-    document.getElementById('statVectorSpeedup').innerText = (scalarCycles / vectorCycles).toFixed(2) + "x ACCELERATION";
-    document.getElementById('statArraySpeedup').innerText = (scalarCycles / arrayCycles).toFixed(2) + "x ACCELERATION";
+    document.getElementById('statVectorSpeedup').innerText = (vectorCycles > 0 ? (scalarCycles / vectorCycles).toFixed(2) : "0.00") + "x ACCELERATION";
+    document.getElementById('statArraySpeedup').innerText = (arrayCycles > 0 ? (scalarCycles / arrayCycles).toFixed(2) : "0.00") + "x ACCELERATION";
 
     const hudClock = document.getElementById('hudClock');
     if (hudClock) hudClock.innerText = `CYCLES: 0000 | ${peCount} LANES`;
@@ -2332,7 +2355,7 @@ function drawPeCanvas() {
         // 1D LINEAR BUS TOPOLOGY
         // ==========================================
         const marginX = isLargePE ? 24 : 50;
-        const peSpacing = (w - marginX * 2) / (peCount - 1);
+        const peSpacing = (w - marginX * 2) / Math.max(1, peCount - 1);
         const peRadius = isLargePE 
             ? Math.max(10, Math.min(14, peSpacing * 0.35)) 
             : Math.max(14, Math.min(22, peSpacing * 0.40));
@@ -2980,12 +3003,13 @@ function onGraphNSlider(val, shouldBeep = true) {
 }
 
 function onGraphFSlider(val, shouldBeep = true) {
-    const f = parseInt(val) || 0;
+    const parsedF = parseInt(val, 10);
+    const f = Number.isFinite(parsedF) ? Math.max(0, Math.min(99, parsedF)) : 0;
     const fLabel = document.getElementById('graphFVal');
     if (fLabel) fLabel.innerText = "f = " + f + "%";
 
     const fDec = f / 100;
-    const sInf = f >= 99.9 ? "∞" : (1 / (1 - fDec)).toFixed(2);
+    const sInf = f >= 100 ? "∞" : (1 / (1 - fDec)).toFixed(2);
     const s16 = (1 / ((1 - fDec) + fDec / 16)).toFixed(2);
 
     const metric = document.getElementById('graphLiveMetric');
@@ -3584,10 +3608,12 @@ function drawSpeedupChart() {
         });
 
         // Dynamic Active Cursor
-        const currentF = parseInt(document.getElementById('graphFSlider')?.value) || 90;
+        const parsedF = parseInt(document.getElementById('graphFSlider')?.value, 10);
+        const rawF = Number.isFinite(parsedF) ? parsedF : 90;
+        const currentF = Math.max(0, Math.min(99.9, rawF));
         const curX = padLeft + (currentF / 100) * pw;
         const curFDecVal = currentF / 100;
-        const sInf = (1 / (1 - curFDecVal));
+        const sInf = rawF >= 100 ? Infinity : (1 / (1 - curFDecVal));
         const s16 = (1 / ((1 - curFDecVal) + curFDecVal / 16));
         const yInf = padTop + ph - (Math.min(20, sInf) / 20.0) * ph;
         const y16 = padTop + ph - (Math.min(20, s16) / 20.0) * ph;
