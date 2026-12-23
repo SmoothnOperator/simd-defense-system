@@ -71,6 +71,15 @@ class SIMDSimulator:
         array_alu_cycles: int = 1,
         array_comm_cycles_per_hop: int = 3,
     ):
+        if not isinstance(vector_reg_length, int) or isinstance(vector_reg_length, bool) or vector_reg_length <= 0:
+            raise ValueError("vector_reg_length (width) must be a positive integer > 0")
+        if not isinstance(array_pe_count, int) or isinstance(array_pe_count, bool) or array_pe_count <= 0:
+            raise ValueError("array_pe_count must be a positive integer > 0")
+        if vector_startup_cycles < 0 or scalar_cycles_per_element < 0:
+            raise ValueError("Cycle parameters must be non-negative")
+        if array_broadcast_cycles + array_alu_cycles <= 0:
+            raise ValueError("Array step cycle cost must be > 0")
+
         self.MVL = vector_reg_length  # Maximum Vector Length (e.g. Cray-1 = 64)
         self.vector_startup = vector_startup_cycles
         self.scalar_cpe = scalar_cycles_per_element
@@ -81,6 +90,11 @@ class SIMDSimulator:
 
     def simulate_vector_add(self, n: int = 64) -> SimulationResult:
         """Simulates C = A + B for n elements across Scalar, Vector, and Array."""
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            raise ValueError("n must be an integer >= 1 for vector addition")
+        if self.MVL <= 0:
+            raise ValueError("vector_reg_length (width) must be > 0")
+
         A = np.arange(1, n + 1, dtype=np.float64)
         B = np.arange(101, 101 + n, dtype=np.float64)
         C = A + B
@@ -171,6 +185,9 @@ class SIMDSimulator:
             f"{self.array_bcast} broadcast + {self.array_alu} ALU = {array_cycles_per_step} cyc/step)."
         )
 
+        if total_vector_cycles <= 0 or total_array_cycles <= 0:
+            raise ValueError("Computed cycle counts must be > 0")
+
         return SimulationResult(
             problem_type="vector_add",
             n=n,
@@ -195,6 +212,11 @@ class SIMDSimulator:
           - Vector Processor: Loads unaligned vectors or register shifts; pipeline flows smoothly.
           - Array Processor: Requires nearest-neighbor communication (Left/Right shifts across PEs).
         """
+        if not isinstance(n, int) or isinstance(n, bool) or n < 3:
+            raise ValueError("n must be an integer >= 3 for stencil simulation")
+        if self.MVL <= 0:
+            raise ValueError("vector_reg_length (width) must be > 0")
+
         A = np.arange(10, 10 + n, dtype=np.float64)
         B = np.zeros(n, dtype=np.float64)
         for i in range(1, n - 1):
@@ -294,6 +316,9 @@ class SIMDSimulator:
             f"because every PE step pays a {2 * self.array_comm}-cycle penalty for nearest-neighbor inter-PE network transfers! "
             f"This demonstrates why Array Processors require fast toroidal/mesh interconnects for stencils."
         )
+
+        if total_vector_cycles <= 0 or total_array_cycles <= 0:
+            raise ValueError("Computed cycle counts must be > 0")
 
         return SimulationResult(
             problem_type="stencil",

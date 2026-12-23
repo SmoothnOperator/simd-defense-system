@@ -17,8 +17,32 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-app.use(cors());
-app.use(express.json());
+app.disable('x-powered-by');
+
+// Security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+const configuredOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+const localOriginRegex = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    if (localOriginRegex.test(origin) || configuredOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  }
+}));
+app.use(express.json({ limit: '16kb' }));
 
 // -----------------------------------------------------------------------------
 // MODULE 1 DATABASE: 6 Sample Loops & Classification Taxonomy
@@ -230,23 +254,57 @@ function getLoopWithWidth(loop, width = 16) {
   };
 }
 
+function parseStrictInt(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '' || typeof value === 'object') {
+    return NaN;
+  }
+  const num = Number(value);
+  return Number.isFinite(num) && Number.isInteger(num) ? num : NaN;
+}
+
+function parseSimdWidth(rawWidth) {
+  if (rawWidth === undefined) return 16;
+  const w = parseStrictInt(rawWidth);
+  if (w !== 8 && w !== 16) return null;
+  return w;
+}
+
 // Module 1: Loops List & Details
 app.get('/api/loops', (req, res) => {
-  const width = req.query.width || 16;
+  const width = parseSimdWidth(req.query.width);
+  if (width === null) {
+    return res.status(400).json({ error: 'Invalid width. Must be 8 or 16.' });
+  }
   res.json(Object.values(loopDatabase).map(l => getLoopWithWidth(l, width)));
 });
 
 app.get('/api/loops/:id', (req, res) => {
   const loop = loopDatabase[req.params.id];
-  if (!loop) return res.status(404).json({ error: "Loop not found" });
-  res.json(getLoopWithWidth(loop, req.query.width || 16));
+  if (!loop) return res.status(404).json({ error: 'Loop not found' });
+  const width = parseSimdWidth(req.query.width);
+  if (width === null) {
+    return res.status(400).json({ error: 'Invalid width. Must be 8 or 16.' });
+  }
+  res.json(getLoopWithWidth(loop, width));
 });
 
-// Module 1: Perform Deep Security Scan
-app.post('/api/scan', (req, res) => {
-  const { loopId, width = 16 } = req.body;
+function handleLoopAnalysis(req, res) {
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({ error: 'Invalid request body. Expected a JSON object.' });
+  }
+
+  const loopId = parseStrictInt(req.body.loopId);
+  if (Number.isNaN(loopId)) {
+    return res.status(400).json({ error: 'Invalid loopId. Must be an integer.' });
+  }
+
+  const width = parseSimdWidth(req.body.width);
+  if (width === null) {
+    return res.status(400).json({ error: 'Invalid width. Must be 8 or 16.' });
+  }
+
   const loop = loopDatabase[loopId];
-  if (!loop) return res.status(404).json({ error: "Loop not found" });
+  if (!loop) return res.status(404).json({ error: 'Loop not found' });
   const scaled = getLoopWithWidth(loop, width);
 
   res.json({
@@ -261,16 +319,39 @@ app.post('/api/scan', (req, res) => {
     lanes: scaled.lanes,
     simdWidth: scaled.simdWidth
   });
-});
+}
+
+// Module 1: Perform Deep Security Scan / Analyze
+app.post('/api/scan', handleLoopAnalysis);
+app.post('/api/analyze', handleLoopAnalysis);
 
 // Module 2: Three-Way Simulator Calculation & Strip Mining
 app.post('/api/simulate', (req, res) => {
-  const kernel = req.body.kernel || 'add'; // 'add' or 'stencil'
-  const n = parseInt(req.body.n) || 64;
-  const peCount = parseInt(req.body.peCount) || 8;
-  const isStencil = kernel === 'stencil';
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({ error: 'Invalid request body. Expected a JSON object.' });
+  }
 
-  const effectiveN = isStencil ? Math.max(1, n - 2) : n;
+  const kernel = req.body.kernel === undefined ? 'add' : req.body.kernel;
+  if (kernel !== 'add' && kernel !== 'stencil') {
+    return res.status(400).json({ error: "Invalid kernel. Must be 'add' or 'stencil'." });
+  }
+
+  const n = req.body.n === undefined ? 64 : parseStrictInt(req.body.n);
+  if (Number.isNaN(n) || n < 1 || n > 100000) {
+    return res.status(400).json({ error: 'Invalid n. Must be a finite integer between 1 and 100000.' });
+  }
+
+  const isStencil = kernel === 'stencil';
+  if (isStencil && n < 3) {
+    return res.status(400).json({ error: "Invalid n for 'stencil' kernel. Must be an integer >= 3." });
+  }
+
+  const peCount = req.body.peCount === undefined ? 8 : parseStrictInt(req.body.peCount);
+  if (Number.isNaN(peCount) || peCount < 1 || peCount > 1024) {
+    return res.status(400).json({ error: 'Invalid peCount. Must be a finite integer between 1 and 1024.' });
+  }
+
+  const effectiveN = isStencil ? (n - 2) : n;
 
   // Scalar Machine: 5 cycles per element
   const scalarCycles = 5 * effectiveN;
@@ -382,7 +463,8 @@ app.get('/api/telemetry/amdahl', (req, res) => {
 app.use(express.static(path.join(__dirname, 'dist')));
 
 // Fallback to standalone HTML or React bundle
-app.get('*', (req, res) => {
+app.use((req, res, next) => {
+  if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
   const distIndex = path.join(__dirname, 'dist', 'index.html');
   res.sendFile(distIndex, (err) => {
     if (err) {
@@ -391,12 +473,31 @@ app.get('*', (req, res) => {
   });
 });
 
-// Start Express server
-app.listen(PORT, () => {
-  console.log(`\n======================================================`);
-  console.log(`  SIMD // DEFENSE SYSTEM - Node.js REST API Server`);
-  console.log(`  Port:      http://localhost:${PORT}`);
-  console.log(`  Health:    http://localhost:${PORT}/api/status`);
-  console.log(`  Endpoints: /api/loops, /api/simulate, /api/workloads`);
-  console.log(`======================================================\n`);
+// Global JSON error middleware
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400 && 'body' in err)) {
+    return res.status(400).json({ error: 'Malformed JSON in request body.' });
+  }
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload exceeds 16kb limit.' });
+  }
+  const status = err.status || err.statusCode || 500;
+  res.status(status).json({
+    error: status >= 500 ? 'Internal server error.' : (err.message || 'Request failed.')
+  });
 });
+
+const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isMainModule) {
+  app.listen(PORT, () => {
+    console.log(`\n======================================================`);
+    console.log(`  SIMD // DEFENSE SYSTEM - Node.js REST API Server`);
+    console.log(`  Port:      http://localhost:${PORT}`);
+    console.log(`  Health:    http://localhost:${PORT}/api/status`);
+    console.log(`  Endpoints: /api/loops, /api/simulate, /api/workloads`);
+    console.log(`======================================================\n`);
+  });
+}
+
+export default app;

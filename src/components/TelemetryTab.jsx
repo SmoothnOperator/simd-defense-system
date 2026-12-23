@@ -43,21 +43,24 @@ export default function TelemetryTab() {
 
   // Slider change handlers
   const handleNSlider = (val) => {
-    const n = parseInt(val) || 1;
+    const parsed = parseInt(val, 10);
+    const n = Number.isFinite(parsed) ? Math.max(1, Math.min(200, parsed)) : 1;
     setNVal(n);
     setAutoScan(false);
     playCyberBeep(320 + Math.min(n * 3, 600), 'sine', 0.02);
   };
 
   const handleFSlider = (val) => {
-    const f = parseInt(val) || 0;
+    const parsed = parseInt(val, 10);
+    const f = Number.isFinite(parsed) ? Math.max(0, Math.min(99, parsed)) : 0;
     setFVal(f);
     setAutoScan(false);
     playCyberBeep(280 + f * 6, 'sine', 0.02);
   };
 
   const handleIntensitySlider = (val) => {
-    const flp = parseFloat(val) || 0.1;
+    const parsed = parseFloat(val);
+    const flp = Number.isFinite(parsed) ? Math.max(0.05, Math.min(8.0, parsed)) : 0.1;
     setIntensity(flp);
     setAutoScan(false);
     playCyberBeep(400 + Math.min(flp * 80, 500), 'sine', 0.02);
@@ -70,12 +73,14 @@ export default function TelemetryTab() {
   };
 
   // Metrics calculation
-  const curScalar = 5 * nVal;
-  const curVector = Math.ceil(nVal / 64) * 12 + nVal;
-  const curLengthSpd = (curScalar / curVector).toFixed(2);
+  const safeNVal = Math.max(1, Number.isFinite(nVal) ? nVal : 1);
+  const curScalar = 5 * safeNVal;
+  const curVector = Math.ceil(safeNVal / 64) * 12 + safeNVal;
+  const curLengthSpd = curVector > 0 ? (curScalar / curVector).toFixed(2) : '0.00';
 
-  const curFDec = fVal / 100;
-  const curAmdahlInf = (1 / (1 - curFDec)).toFixed(2);
+  const safeFVal = Math.max(0, Math.min(100, Number.isFinite(fVal) ? fVal : 0));
+  const curFDec = safeFVal / 100;
+  const curAmdahlInf = safeFVal >= 100 ? '∞' : (1 / (1 - curFDec)).toFixed(2);
   const curAmdahl16 = (1 / ((1 - curFDec) + curFDec / 16)).toFixed(2);
 
   const peakCompute = 96; // GFLOP/s peak SIMD
@@ -596,9 +601,10 @@ export default function TelemetryTab() {
         });
 
         // Dynamic Active Cursor
-        const curX = padLeft + (currentF / 100) * pw;
-        const curFDecVal = currentF / 100;
-        const sInf = (1 / (1 - curFDecVal));
+        const safeCurrentF = Math.max(0, Math.min(99.9, Number.isFinite(currentF) ? currentF : 0));
+        const curX = padLeft + (safeCurrentF / 100) * pw;
+        const curFDecVal = safeCurrentF / 100;
+        const sInf = currentF >= 100 ? Infinity : (1 / (1 - curFDecVal));
         const s16 = (1 / ((1 - curFDecVal) + curFDecVal / 16));
         const yInf = padTop + ph - (Math.min(20, sInf) / 20.0) * ph;
         const y16 = padTop + ph - (Math.min(20, s16) / 20.0) * ph;
@@ -630,7 +636,8 @@ export default function TelemetryTab() {
         ctx.stroke();
 
         // Callout Pill
-        const aPillText = `f=${currentF}%: P=16 → ${s16.toFixed(2)}x | P=∞ → ${sInf.toFixed(2)}x`;
+        const sInfDisplay = currentF >= 100 ? '∞' : `${sInf.toFixed(2)}x`;
+        const aPillText = `f=${Math.round(safeCurrentF)}%: P=16 → ${s16.toFixed(2)}x | P=∞ → ${sInfDisplay}`;
         ctx.font = "bold 9.5px 'JetBrains Mono', monospace";
         const atw = ctx.measureText(aPillText).width;
         let apx = curX - (atw + 16) / 2;

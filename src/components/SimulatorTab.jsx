@@ -20,14 +20,19 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
   const raceAnimRef = useRef(null);
 
   const isStencil = kernel === 'stencil';
-  const effectiveN = isStencil ? Math.max(1, n - 2) : n;
-  const totalSteps = Math.ceil(n / peCount);
+  const minN = isStencil ? 3 : 1;
+  const safeN = Math.max(minN, Math.min(512, Number.isFinite(n) ? n : minN));
+  const safePeCount = Math.max(1, Number.isFinite(peCount) ? peCount : 8);
+  const effectiveN = isStencil ? (safeN - 2) : safeN;
+  const totalSteps = Math.max(1, Math.ceil(safeN / safePeCount));
 
   // Cycle formulas
-  const scalarCycles = isStencil ? 5 * (n - 2) : 5 * n;
+  const scalarCycles = 5 * effectiveN;
   const numChunks = Math.ceil(effectiveN / 64);
-  const vectorCycles = isStencil ? (numChunks * 14 + (n - 2)) : (numChunks * 12 + n);
+  const vectorCycles = isStencil ? (numChunks * 14 + effectiveN) : (numChunks * 12 + effectiveN);
   const targetArrayCycles = totalSteps * (isStencil ? 9 : 3);
+  const vectorSpeedup = vectorCycles > 0 ? (scalarCycles / vectorCycles).toFixed(2) : '0.00';
+  const arraySpeedup = targetArrayCycles > 0 ? (scalarCycles / targetArrayCycles).toFixed(2) : '0.00';
 
   // Update parent top bar telemetry cycles
   useEffect(() => {
@@ -77,7 +82,8 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
     setIsPlaying(false);
     const clamped = Math.max(0, Math.min(targetArrayCycles, scrubCyc));
     setCurrentCycles(clamped);
-    const step = Math.min(totalSteps - 1, Math.floor((clamped / targetArrayCycles) * totalSteps));
+    const progress = targetArrayCycles > 0 ? (clamped / targetArrayCycles) : 0;
+    const step = Math.min(totalSteps - 1, Math.floor(progress * totalSteps));
     setStepIndex(step);
     packetProgressRef.current = (clamped % (isStencil ? 9 : 3)) / (isStencil ? 9 : 3);
     playCyberBeep(450 + scrubCyc * 10, 'sine', 0.02);
@@ -94,11 +100,11 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
 
     const raceTick = () => {
       cyc += 2;
-      const sProg = Math.min(100, (Math.floor(cyc / 5) / n) * 100);
-      const vProg = cyc < 12 ? 0 : Math.min(100, ((cyc - 12) / n) * 100);
+      const sProg = Math.min(100, (Math.floor(cyc / 5) / safeN) * 100);
+      const vProg = cyc < 12 ? 0 : Math.min(100, ((cyc - 12) / safeN) * 100);
       const arrStepDuration = isStencil ? 9 : 3;
       const aSteps = Math.floor(cyc / arrStepDuration);
-      const aProg = Math.min(100, ((aSteps * peCount) / n) * 100);
+      const aProg = Math.min(100, ((aSteps * safePeCount) / safeN) * 100);
 
       const allDone = sProg >= 100 && vProg >= 100 && aProg >= 100;
 
@@ -188,7 +194,7 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
         // 1D LINEAR BUS TOPOLOGY
         // ==========================================
         const marginX = isLargePE ? 24 : 50;
-        const peSpacing = (w - marginX * 2) / (peCount - 1);
+        const peSpacing = (w - marginX * 2) / Math.max(1, peCount - 1);
         const peRadius = isLargePE
           ? Math.max(10, Math.min(14, peSpacing * 0.35))
           : Math.max(14, Math.min(22, peSpacing * 0.40));
@@ -548,7 +554,16 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
             <label style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'var(--text-dim)', display: 'block', marginBottom: '4px' }}>
               KERNEL WORKLOAD:
             </label>
-            <select value={kernel} onChange={(e) => setKernel(e.target.value)}>
+            <select
+              value={kernel}
+              onChange={(e) => {
+                const nextKernel = e.target.value;
+                setKernel(nextKernel);
+                if (nextKernel === 'stencil' && n < 3) {
+                  setN(3);
+                }
+              }}
+            >
               <option value="add">Vector Addition: C = A + B</option>
               <option value="stencil">1D Stencil: B[i] = A[i-1] + A[i+1]</option>
             </select>
@@ -560,11 +575,18 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
             </label>
             <input
               type="number"
-              value={n}
-              min="8"
+              value={safeN}
+              min={minN}
               max="512"
-              step="8"
-              onChange={(e) => setN(parseInt(e.target.value) || 64)}
+              step="1"
+              onChange={(e) => {
+                const parsed = parseInt(e.target.value, 10);
+                if (Number.isNaN(parsed)) {
+                  setN(minN);
+                } else {
+                  setN(Math.max(minN, Math.min(512, parsed)));
+                }
+              }}
             />
           </div>
 
@@ -598,7 +620,7 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
               {vectorCycles} <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>cycles</span>
             </div>
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.7rem', color: '#d1d5db', marginTop: '2px' }}>
-              {(scalarCycles / vectorCycles).toFixed(2)}x ACCELERATION
+              {vectorSpeedup}x ACCELERATION
             </div>
           </div>
 
@@ -608,7 +630,7 @@ export default function SimulatorTab({ onUpdateCycles, initialKernel = 'add' }) 
               {currentCycles} / {targetArrayCycles} <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)' }}>cycles</span>
             </div>
             <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.7rem', color: 'var(--neon-emerald)', marginTop: '2px' }}>
-              {(scalarCycles / targetArrayCycles).toFixed(2)}x ACCELERATION
+              {arraySpeedup}x ACCELERATION
             </div>
           </div>
         </div>
