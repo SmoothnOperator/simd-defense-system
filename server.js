@@ -14,35 +14,63 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
 const PORT = process.env.PORT || 5000;
 
-app.disable('x-powered-by');
+function parsePositiveInt(value, fallback) {
+  const num = Number(value);
+  return Number.isInteger(num) && num > 0 ? num : fallback;
+}
 
-// Security headers
-app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  next();
-});
-
-const configuredOrigins = (process.env.CORS_ORIGIN || '')
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
-const localOriginRegex = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
-
-app.use(cors({
-  origin(origin, callback) {
-    if (!origin) return callback(null, true);
-    if (localOriginRegex.test(origin) || configuredOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    return callback(null, false);
+function logJson(level, payload) {
+  const line = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    level,
+    ...payload
+  });
+  if (level === 'error') {
+    console.error(line);
+  } else {
+    console.log(line);
   }
-}));
-app.use(express.json({ limit: '16kb' }));
+}
+
+function createRateLimiter({ maxRequests, windowMs }) {
+  const hits = new Map();
+
+  return (req, res, next) => {
+    const now = Date.now();
+    if (hits.size > 1000) {
+      for (const [key, entry] of hits) {
+        if (now >= entry.resetAt) hits.delete(key);
+      }
+    }
+
+    const clientKey = req.ip || req.socket?.remoteAddress || 'unknown';
+    let entry = hits.get(clientKey);
+    if (!entry || now >= entry.resetAt) {
+      entry = { count: 0, resetAt: now + windowMs };
+      hits.set(clientKey, entry);
+    }
+
+    entry.count += 1;
+    const remaining = Math.max(0, maxRequests - entry.count);
+    const resetEpochSeconds = Math.ceil(entry.resetAt / 1000);
+
+    res.setHeader('X-RateLimit-Limit', String(maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(resetEpochSeconds));
+
+    if (entry.count > maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      return res.status(429).json({
+        error: 'Too many requests, please try again later.'
+      });
+    }
+
+    return next();
+  };
+}
 
 // -----------------------------------------------------------------------------
 // MODULE 1 DATABASE: 6 Sample Loops & Classification Taxonomy
@@ -203,23 +231,8 @@ const workloadDB = {
 };
 
 // -----------------------------------------------------------------------------
-// REST API ENDPOINTS
+// HELPER FUNCTIONS
 // -----------------------------------------------------------------------------
-
-// System Status
-app.get('/api/status', (req, res) => {
-  res.json({
-    system: "SIMD // DEFENSE SYSTEM",
-    version: "VIV-SPEC 2026",
-    status: "ONLINE",
-    classification: "AIR-GAPPED // TOP SECRET",
-    uptimeSeconds: process.uptime(),
-    memoryUsageMB: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
-    timestamp: new Date().toISOString()
-  });
-});
-
-// Helper to get loop data scaled to 8 (AVX2) or 16 (AVX-512) SIMD lanes
 function getLoopWithWidth(loop, width = 16) {
   const w = parseInt(width) === 8 ? 8 : 16;
   let lanes = [];
@@ -269,25 +282,6 @@ function parseSimdWidth(rawWidth) {
   return w;
 }
 
-// Module 1: Loops List & Details
-app.get('/api/loops', (req, res) => {
-  const width = parseSimdWidth(req.query.width);
-  if (width === null) {
-    return res.status(400).json({ error: 'Invalid width. Must be 8 or 16.' });
-  }
-  res.json(Object.values(loopDatabase).map(l => getLoopWithWidth(l, width)));
-});
-
-app.get('/api/loops/:id', (req, res) => {
-  const loop = loopDatabase[req.params.id];
-  if (!loop) return res.status(404).json({ error: 'Loop not found' });
-  const width = parseSimdWidth(req.query.width);
-  if (width === null) {
-    return res.status(400).json({ error: 'Invalid width. Must be 8 or 16.' });
-  }
-  res.json(getLoopWithWidth(loop, width));
-});
-
 function handleLoopAnalysis(req, res) {
   if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
     return res.status(400).json({ error: 'Invalid request body. Expected a JSON object.' });
@@ -321,182 +315,317 @@ function handleLoopAnalysis(req, res) {
   });
 }
 
-// Module 1: Perform Deep Security Scan / Analyze
-app.post('/api/scan', handleLoopAnalysis);
-app.post('/api/analyze', handleLoopAnalysis);
+// -----------------------------------------------------------------------------
+// EXPRESS APPLICATION FACTORY
+// -----------------------------------------------------------------------------
+export function createApp(options = {}) {
+  const app = express();
+  app.disable('x-powered-by');
 
-// Module 2: Three-Way Simulator Calculation & Strip Mining
-app.post('/api/simulate', (req, res) => {
-  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-    return res.status(400).json({ error: 'Invalid request body. Expected a JSON object.' });
-  }
+  const rateLimitMax = parsePositiveInt(
+    options.rateLimitMax ?? process.env.RATE_LIMIT_MAX,
+    60
+  );
+  const rateLimitWindowMs = parsePositiveInt(
+    options.rateLimitWindowMs ?? process.env.RATE_LIMIT_WINDOW_MS,
+    60000
+  );
+  const apiRateLimiter = createRateLimiter({
+    maxRequests: rateLimitMax,
+    windowMs: rateLimitWindowMs
+  });
 
-  const kernel = req.body.kernel === undefined ? 'add' : req.body.kernel;
-  if (kernel !== 'add' && kernel !== 'stencil') {
-    return res.status(400).json({ error: "Invalid kernel. Must be 'add' or 'stencil'." });
-  }
-
-  const n = req.body.n === undefined ? 64 : parseStrictInt(req.body.n);
-  if (Number.isNaN(n) || n < 1 || n > 100000) {
-    return res.status(400).json({ error: 'Invalid n. Must be a finite integer between 1 and 100000.' });
-  }
-
-  const isStencil = kernel === 'stencil';
-  if (isStencil && n < 3) {
-    return res.status(400).json({ error: "Invalid n for 'stencil' kernel. Must be an integer >= 3." });
-  }
-
-  const peCount = req.body.peCount === undefined ? 8 : parseStrictInt(req.body.peCount);
-  if (Number.isNaN(peCount) || peCount < 1 || peCount > 1024) {
-    return res.status(400).json({ error: 'Invalid peCount. Must be a finite integer between 1 and 1024.' });
-  }
-
-  const effectiveN = isStencil ? (n - 2) : n;
-
-  // Scalar Machine: 5 cycles per element
-  const scalarCycles = 5 * effectiveN;
-
-  // Vector Processor: 12 startup cycles per strip-mining chunk (MVL=64) + 1 cycle per element
-  const numChunks = Math.ceil(effectiveN / 64);
-  const vectorStartupCycles = numChunks * (isStencil ? 14 : 12);
-  const vectorCycles = vectorStartupCycles + effectiveN;
-
-  // Array Processor: lockstep PEs (n/peCount steps)
-  // Add: 3 cycles per step (1 fetch + 1 CU broadcast + 1 ALU add)
-  // Stencil: 9 cycles per step (+6 cycle inter-PE routing penalty!)
-  const totalSteps = Math.ceil(n / peCount);
-  const stepCost = isStencil ? 9 : 3;
-  const arrayCycles = totalSteps * stepCost;
-
-  // Generate strip mining chunks
-  const chunks = [];
-  let remaining = effectiveN;
-  let chunkIdx = 0;
-  while (remaining > 0) {
-    const chunkLen = Math.min(64, remaining);
-    const start = chunkIdx * 64;
-    const end = start + chunkLen;
-    const cycles = (isStencil ? 14 : 12) + chunkLen;
-    chunks.push({
-      index: chunkIdx,
-      start,
-      end,
-      elements: chunkLen,
-      cycles,
-      active: chunkIdx === 0
+  // Structured JSON request logger
+  app.use((req, res, next) => {
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      const status = res.statusCode;
+      const level = status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info';
+      logJson(level, {
+        method: req.method,
+        path: req.originalUrl || req.path,
+        status,
+        durationMs: Math.round(durationMs * 100) / 100
+      });
     });
-    remaining -= chunkLen;
-    chunkIdx++;
-  }
-
-  res.json({
-    kernel,
-    n,
-    peCount,
-    isStencil,
-    effectiveN,
-    totalSteps,
-    cycles: {
-      scalar: scalarCycles,
-      vector: vectorCycles,
-      array: arrayCycles
-    },
-    speedup: {
-      vector: parseFloat((scalarCycles / vectorCycles).toFixed(2)),
-      array: parseFloat((scalarCycles / arrayCycles).toFixed(2))
-    },
-    stripMining: {
-      mvl: 64,
-      totalChunks: numChunks,
-      chunks
-    },
-    archInsight: isStencil
-      ? "CRITICAL DIFFERENTIATOR: While Array Processors spike in latency due to PE-to-PE packet routing across the mesh bus (+6 cycles/step), Vector Processors handle stencils via internal pipelined register shifts without bus stalls."
-      : "For embarrassingly parallel loops, Array Processors scale linearly with PE count, while Vector Processors amortize startup latency over long vector chunks."
+    next();
   });
-});
 
-// Module 3: Workload Recommender
-app.get('/api/workloads', (req, res) => {
-  res.json(Object.values(workloadDB));
-});
+  // Security headers
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
 
-app.get('/api/workloads/:id', (req, res) => {
-  const item = workloadDB[req.params.id];
-  if (!item) return res.status(404).json({ error: "Workload not found" });
-  res.json(item);
-});
+  const configuredOrigins = (process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  const localOriginRegex = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
 
-// Module 4: Theoretical Acceleration Telemetry Data
-app.get('/api/telemetry/length', (req, res) => {
-  const points = [];
-  for (let n = 1; n <= 200; n++) {
-    const scalar = 5 * n;
-    const vector = Math.ceil(n / 64) * 12 + n;
-    const speedup = parseFloat((scalar / vector).toFixed(3));
-    points.push({ n, scalar, vector, speedup });
-  }
-  res.json(points);
-});
-
-app.get('/api/telemetry/amdahl', (req, res) => {
-  const factors = [4, 8, 16, 64, Infinity];
-  const curves = factors.map(P => {
-    const data = [];
-    for (let f = 0; f <= 95; f++) {
-      const fDec = f / 100;
-      const speedup = P === Infinity 
-        ? parseFloat((1 / (1 - fDec)).toFixed(2))
-        : parseFloat((1 / ((1 - fDec) + fDec / P)).toFixed(2));
-      data.push({ f, speedup });
+  app.use(cors({
+    origin(origin, callback) {
+      if (!origin) return callback(null, true);
+      if (localOriginRegex.test(origin) || configuredOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, false);
     }
-    return {
-      p: P === Infinity ? "Infinity" : P,
-      label: P === Infinity ? "P = ∞ (Limit)" : `P = ${P}`,
-      data
-    };
+  }));
+  app.use(express.json({ limit: '16kb' }));
+
+  function sendHealth(req, res) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      status: 'ok',
+      uptimeSeconds: Math.round(process.uptime() * 100) / 100,
+      timestamp: new Date().toISOString()
+    });
+  }
+
+  app.get('/health', sendHealth);
+
+  // /api middleware: no-store caching + in-memory rate limiter
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  }, apiRateLimiter);
+
+  app.get('/api/health', sendHealth);
+
+  // System Status
+  app.get('/api/status', (req, res) => {
+    res.json({
+      system: "SIMD // DEFENSE SYSTEM",
+      version: "VIV-SPEC 2026",
+      status: "ONLINE",
+      classification: "AIR-GAPPED // TOP SECRET",
+      uptimeSeconds: process.uptime(),
+      memoryUsageMB: Math.round(process.memoryUsage().heapUsed / 1024 / 1024),
+      timestamp: new Date().toISOString()
+    });
   });
-  res.json(curves);
-});
 
-// Static assets for production build
-app.use(express.static(path.join(__dirname, 'dist')));
-
-// Fallback to standalone HTML or React bundle
-app.use((req, res, next) => {
-  if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
-  const distIndex = path.join(__dirname, 'dist', 'index.html');
-  res.sendFile(distIndex, (err) => {
-    if (err) {
-      res.sendFile(path.join(__dirname, 'standalone.html'));
+  // Module 1: Loops List & Details
+  app.get('/api/loops', (req, res) => {
+    const width = parseSimdWidth(req.query.width);
+    if (width === null) {
+      return res.status(400).json({ error: 'Invalid width. Must be 8 or 16.' });
     }
+    res.json(Object.values(loopDatabase).map(l => getLoopWithWidth(l, width)));
   });
-});
 
-// Global JSON error middleware
-app.use((err, req, res, next) => {
-  if (res.headersSent) return next(err);
-  if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400 && 'body' in err)) {
-    return res.status(400).json({ error: 'Malformed JSON in request body.' });
-  }
-  if (err.type === 'entity.too.large') {
-    return res.status(413).json({ error: 'Request payload exceeds 16kb limit.' });
-  }
-  const status = err.status || err.statusCode || 500;
-  res.status(status).json({
-    error: status >= 500 ? 'Internal server error.' : (err.message || 'Request failed.')
+  app.get('/api/loops/:id', (req, res) => {
+    const loop = loopDatabase[req.params.id];
+    if (!loop) return res.status(404).json({ error: 'Loop not found' });
+    const width = parseSimdWidth(req.query.width);
+    if (width === null) {
+      return res.status(400).json({ error: 'Invalid width. Must be 8 or 16.' });
+    }
+    res.json(getLoopWithWidth(loop, width));
   });
-});
+
+  // Module 1: Perform Deep Security Scan / Analyze
+  app.post('/api/scan', handleLoopAnalysis);
+  app.post('/api/analyze', handleLoopAnalysis);
+
+  // Module 2: Three-Way Simulator Calculation & Strip Mining
+  app.post('/api/simulate', (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Invalid request body. Expected a JSON object.' });
+    }
+
+    const kernel = req.body.kernel === undefined ? 'add' : req.body.kernel;
+    if (kernel !== 'add' && kernel !== 'stencil') {
+      return res.status(400).json({ error: "Invalid kernel. Must be 'add' or 'stencil'." });
+    }
+
+    const n = req.body.n === undefined ? 64 : parseStrictInt(req.body.n);
+    if (Number.isNaN(n) || n < 1 || n > 100000) {
+      return res.status(400).json({ error: 'Invalid n. Must be a finite integer between 1 and 100000.' });
+    }
+
+    const isStencil = kernel === 'stencil';
+    if (isStencil && n < 3) {
+      return res.status(400).json({ error: "Invalid n for 'stencil' kernel. Must be an integer >= 3." });
+    }
+
+    const peCount = req.body.peCount === undefined ? 8 : parseStrictInt(req.body.peCount);
+    if (Number.isNaN(peCount) || peCount < 1 || peCount > 1024) {
+      return res.status(400).json({ error: 'Invalid peCount. Must be a finite integer between 1 and 1024.' });
+    }
+
+    const effectiveN = isStencil ? (n - 2) : n;
+
+    // Scalar Machine: 5 cycles per element
+    const scalarCycles = 5 * effectiveN;
+
+    // Vector Processor: 12 startup cycles per strip-mining chunk (MVL=64) + 1 cycle per element
+    const numChunks = Math.ceil(effectiveN / 64);
+    const vectorStartupCycles = numChunks * (isStencil ? 14 : 12);
+    const vectorCycles = vectorStartupCycles + effectiveN;
+
+    // Array Processor: lockstep PEs (n/peCount steps)
+    // Add: 3 cycles per step (1 fetch + 1 CU broadcast + 1 ALU add)
+    // Stencil: 9 cycles per step (+6 cycle inter-PE routing penalty!)
+    const totalSteps = Math.ceil(n / peCount);
+    const stepCost = isStencil ? 9 : 3;
+    const arrayCycles = totalSteps * stepCost;
+
+    // Generate strip mining chunks
+    const chunks = [];
+    let remaining = effectiveN;
+    let chunkIdx = 0;
+    while (remaining > 0) {
+      const chunkLen = Math.min(64, remaining);
+      const start = chunkIdx * 64;
+      const end = start + chunkLen;
+      const cycles = (isStencil ? 14 : 12) + chunkLen;
+      chunks.push({
+        index: chunkIdx,
+        start,
+        end,
+        elements: chunkLen,
+        cycles,
+        active: chunkIdx === 0
+      });
+      remaining -= chunkLen;
+      chunkIdx++;
+    }
+
+    res.json({
+      kernel,
+      n,
+      peCount,
+      isStencil,
+      effectiveN,
+      totalSteps,
+      cycles: {
+        scalar: scalarCycles,
+        vector: vectorCycles,
+        array: arrayCycles
+      },
+      speedup: {
+        vector: parseFloat((scalarCycles / vectorCycles).toFixed(2)),
+        array: parseFloat((scalarCycles / arrayCycles).toFixed(2))
+      },
+      stripMining: {
+        mvl: 64,
+        totalChunks: numChunks,
+        chunks
+      },
+      archInsight: isStencil
+        ? "CRITICAL DIFFERENTIATOR: While Array Processors spike in latency due to PE-to-PE packet routing across the mesh bus (+6 cycles/step), Vector Processors handle stencils via internal pipelined register shifts without bus stalls."
+        : "For embarrassingly parallel loops, Array Processors scale linearly with PE count, while Vector Processors amortize startup latency over long vector chunks."
+    });
+  });
+
+  // Module 3: Workload Recommender
+  app.get('/api/workloads', (req, res) => {
+    res.json(Object.values(workloadDB));
+  });
+
+  app.get('/api/workloads/:id', (req, res) => {
+    const item = workloadDB[req.params.id];
+    if (!item) return res.status(404).json({ error: "Workload not found" });
+    res.json(item);
+  });
+
+  // Module 4: Theoretical Acceleration Telemetry Data
+  app.get('/api/telemetry/length', (req, res) => {
+    const points = [];
+    for (let n = 1; n <= 200; n++) {
+      const scalar = 5 * n;
+      const vector = Math.ceil(n / 64) * 12 + n;
+      const speedup = parseFloat((scalar / vector).toFixed(3));
+      points.push({ n, scalar, vector, speedup });
+    }
+    res.json(points);
+  });
+
+  app.get('/api/telemetry/amdahl', (req, res) => {
+    const factors = [4, 8, 16, 64, Infinity];
+    const curves = factors.map(P => {
+      const data = [];
+      for (let f = 0; f <= 95; f++) {
+        const fDec = f / 100;
+        const speedup = P === Infinity
+          ? parseFloat((1 / (1 - fDec)).toFixed(2))
+          : parseFloat((1 / ((1 - fDec) + fDec / P)).toFixed(2));
+        data.push({ f, speedup });
+      }
+      return {
+        p: P === Infinity ? "Infinity" : P,
+        label: P === Infinity ? "P = ∞ (Limit)" : `P = ${P}`,
+        data
+      };
+    });
+    res.json(curves);
+  });
+
+  // Explicit 404 JSON handler for unknown /api/* routes
+  app.use('/api', (req, res) => {
+    res.status(404).json({ error: `API route not found: ${req.method} ${req.originalUrl}` });
+  });
+
+  // Static assets for production build
+  const resolvedDistPath = options.distPath || path.join(__dirname, 'dist');
+  app.use(express.static(resolvedDistPath, {
+    setHeaders(res, filePath) {
+      const normalized = filePath.replace(/\\/g, '/');
+      if (normalized.includes('/assets/')) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else if (path.basename(filePath) === 'index.html') {
+        res.setHeader('Cache-Control', 'no-cache');
+      }
+    }
+  }));
+
+  // Fallback to standalone HTML or React bundle
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' || req.path.startsWith('/api')) return next();
+    res.setHeader('Cache-Control', 'no-cache');
+    const distIndex = path.join(resolvedDistPath, 'index.html');
+    res.sendFile(distIndex, (err) => {
+      if (err && !res.headersSent) {
+        res.sendFile(path.join(__dirname, 'standalone.html'));
+      }
+    });
+  });
+
+  // Global JSON error middleware
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400 && 'body' in err)) {
+      return res.status(400).json({ error: 'Malformed JSON in request body.' });
+    }
+    if (err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Request payload exceeds 16kb limit.' });
+    }
+    const status = err.status || err.statusCode || 500;
+    logJson('error', {
+      method: req.method,
+      path: req.originalUrl || req.path,
+      status,
+      error: err.message || 'Unhandled server error'
+    });
+    res.status(status).json({
+      error: status >= 500 ? 'Internal server error.' : (err.message || 'Request failed.')
+    });
+  });
+
+  return app;
+}
+
+const app = createApp();
 
 const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMainModule) {
   app.listen(PORT, () => {
-    console.log(`\n======================================================`);
-    console.log(`  SIMD // DEFENSE SYSTEM - Node.js REST API Server`);
-    console.log(`  Port:      http://localhost:${PORT}`);
-    console.log(`  Health:    http://localhost:${PORT}/api/status`);
-    console.log(`  Endpoints: /api/loops, /api/simulate, /api/workloads`);
-    console.log(`======================================================\n`);
+    logJson('info', { event: 'server_started', port: PORT });
   });
 }
 
