@@ -21,6 +21,39 @@ function parsePositiveInt(value, fallback) {
   return Number.isInteger(num) && num > 0 ? num : fallback;
 }
 
+function parseTrustProxy(val) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    return Number.isInteger(val) && val >= 0 ? val : false;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim().toLowerCase();
+    if (!trimmed || trimmed === 'false') return false;
+    if (trimmed === 'true') return true;
+    if (trimmed === 'loopback') return 'loopback';
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      return Number.isSafeInteger(num) && num >= 0 ? num : false;
+    }
+  }
+  return false;
+}
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data: blob:",
+  "connect-src 'self' http://localhost:* http://127.0.0.1:*",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'"
+].join('; ');
+
+const PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=(), payment=()';
+
 function logJson(level, payload) {
   const line = JSON.stringify({
     timestamp: new Date().toISOString(),
@@ -321,6 +354,7 @@ function handleLoopAnalysis(req, res) {
 export function createApp(options = {}) {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', parseTrustProxy(options.trustProxy ?? process.env.TRUST_PROXY));
 
   const rateLimitMax = parsePositiveInt(
     options.rateLimitMax ?? process.env.RATE_LIMIT_MAX,
@@ -357,6 +391,8 @@ export function createApp(options = {}) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+    res.setHeader('Permissions-Policy', PERMISSIONS_POLICY);
     next();
   });
 

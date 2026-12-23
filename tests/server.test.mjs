@@ -172,3 +172,68 @@ test('Rate limiter returns 429 with Retry-After and X-RateLimit-* headers when l
   const body = await r3.json();
   assert.match(body.error, /too many requests/i);
 });
+
+test('Security headers include Content-Security-Policy and Permissions-Policy', async (t) => {
+  const srv = await startTestServer();
+  t.after(() => srv.close());
+
+  const res = await fetch(`${srv.baseUrl}/api/health`);
+  assert.equal(res.status, 200);
+  assert.equal(
+    res.headers.get('content-security-policy'),
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+  );
+  assert.equal(
+    res.headers.get('permissions-policy'),
+    'camera=(), microphone=(), geolocation=(), payment=()'
+  );
+});
+
+test('Rate limiter ignores X-Forwarded-For by default and respects it when trustProxy is enabled', async (t) => {
+  const unproxied = await startTestServer({ rateLimitMax: 1, rateLimitWindowMs: 60000 });
+  t.after(() => unproxied.close());
+
+  const u1 = await fetch(`${unproxied.baseUrl}/api/loops`, {
+    headers: { 'X-Forwarded-For': '203.0.113.10' }
+  });
+  assert.equal(u1.status, 200);
+
+  const u2 = await fetch(`${unproxied.baseUrl}/api/loops`, {
+    headers: { 'X-Forwarded-For': '203.0.113.11' }
+  });
+  assert.equal(u2.status, 429);
+
+  const proxied = await startTestServer({ trustProxy: 1, rateLimitMax: 1, rateLimitWindowMs: 60000 });
+  t.after(() => proxied.close());
+
+  const p1 = await fetch(`${proxied.baseUrl}/api/loops`, {
+    headers: { 'X-Forwarded-For': '203.0.113.10' }
+  });
+  assert.equal(p1.status, 200);
+
+  const p2 = await fetch(`${proxied.baseUrl}/api/loops`, {
+    headers: { 'X-Forwarded-For': '203.0.113.10' }
+  });
+  assert.equal(p2.status, 429);
+
+  const p3 = await fetch(`${proxied.baseUrl}/api/loops`, {
+    headers: { 'X-Forwarded-For': '203.0.113.11' }
+  });
+  assert.equal(p3.status, 200);
+
+  const loopback = await startTestServer({ trustProxy: 'loopback', rateLimitMax: 1, rateLimitWindowMs: 60000 });
+  t.after(() => loopback.close());
+  assert.equal((await fetch(`${loopback.baseUrl}/api/loops`, { headers: { 'X-Forwarded-For': '203.0.113.20' } })).status, 200);
+  assert.equal((await fetch(`${loopback.baseUrl}/api/loops`, { headers: { 'X-Forwarded-For': '203.0.113.21' } })).status, 200);
+
+  const prevTrustProxy = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  t.after(() => {
+    if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTrustProxy;
+  });
+  const envProxied = await startTestServer({ rateLimitMax: 1, rateLimitWindowMs: 60000 });
+  t.after(() => envProxied.close());
+  assert.equal((await fetch(`${envProxied.baseUrl}/api/loops`, { headers: { 'X-Forwarded-For': '203.0.113.30' } })).status, 200);
+  assert.equal((await fetch(`${envProxied.baseUrl}/api/loops`, { headers: { 'X-Forwarded-For': '203.0.113.31' } })).status, 200);
+});
